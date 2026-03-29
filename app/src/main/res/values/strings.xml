@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">bajeti</string>
+    <string name="widget_description">Shows summary and new messages</string>
+</resources>
