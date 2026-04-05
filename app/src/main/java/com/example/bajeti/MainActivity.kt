@@ -30,7 +30,7 @@ class MainActivity : ComponentActivity() {
                     ) { CircularProgressIndicator() }
                     MainUiState.SignedOut -> SignInOrUpView(modifier = Modifier.fillMaxSize())
                     MainUiState.SignedIn -> BajetiTheme(darkTheme = false) {
-                        HomeScreen(
+                        WebViewMainScreen(
                             onSignOut = { viewModel.signOut() },
                             modifier = Modifier.fillMaxSize()
                         )

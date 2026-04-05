@@ -433,7 +433,7 @@ private fun OverviewTabContent(
 }
 
 @Composable
-private fun SmsImportTabContent(
+internal fun SmsImportTabContent(
     watchedSenders: List<String>,
     onAddSender: (String) -> Unit,
     onRemoveSender: (String) -> Unit
@@ -1189,7 +1189,7 @@ private fun saveWidgetSummaryPreference(context: android.content.Context, showSu
         .apply()
 }
 
-private fun loadWatchedSenders(context: android.content.Context): List<String> {
+internal fun loadWatchedSenders(context: android.content.Context): List<String> {
     val prefs = context.getSharedPreferences("sms_watch_prefs", android.content.Context.MODE_PRIVATE)
     return prefs.getStringSet("watched_senders", emptySet())
         .orEmpty()
@@ -1197,7 +1197,7 @@ private fun loadWatchedSenders(context: android.content.Context): List<String> {
         .sorted()
 }
 
-private fun saveWatchedSenders(context: android.content.Context, senders: List<String>) {
+internal fun saveWatchedSenders(context: android.content.Context, senders: List<String>) {
     context.getSharedPreferences("sms_watch_prefs", android.content.Context.MODE_PRIVATE)
         .edit()
         .putStringSet("watched_senders", senders.toSet())
