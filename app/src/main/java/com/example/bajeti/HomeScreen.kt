@@ -1,9 +1,15 @@
 package com.example.bajeti
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.content.pm.PackageManager
+import android.provider.Settings
 import android.provider.Telephony
 import android.util.Log
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -34,6 +40,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -44,6 +51,7 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,7 +70,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.clerk.api.Clerk
 import com.clerk.api.network.serialization.onFailure
 import com.clerk.api.network.serialization.onSuccess
@@ -439,11 +450,12 @@ private fun SmsImportTabContent(
     onRemoveSender: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     var showSenderPicker by remember { mutableStateOf(false) }
     var senderSearchQuery by remember { mutableStateOf("") }
     var deviceSenders by remember { mutableStateOf<List<String>>(emptyList()) }
-    var hasSmsPermission by remember { mutableStateOf(false) }
+    var hasSmsPermission by remember { mutableStateOf(isSmsPermissionGranted(context)) }
     var importingSender by remember { mutableStateOf<String?>(null) }
     var importProgressText by remember { mutableStateOf<String?>(null) }
     var importSummaryDialog by remember { mutableStateOf<String?>(null) }
@@ -453,12 +465,19 @@ private fun SmsImportTabContent(
         else deviceSenders.filter { it.contains(query, ignoreCase = true) }
     }
 
-    LaunchedEffect(Unit) {
-        hasSmsPermission = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.READ_SMS
-        ) == PackageManager.PERMISSION_GRANTED
+    LaunchedEffect(hasSmsPermission) {
         deviceSenders = loadDeviceSmsSenders(context)
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasSmsPermission = isSmsPermissionGranted(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     Column(
@@ -692,10 +711,30 @@ private fun SettingsTabContent(
     onRedoSetup: () -> Unit,
     onSignOut: () -> Unit
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var currencyExpanded by remember { mutableStateOf(false) }
     var periodExpanded by remember { mutableStateOf(false) }
     var selectedCurrency by remember(prefs.currency) { mutableStateOf(prefs.currency) }
     var selectedPeriod by remember(prefs.budgetPeriod) { mutableStateOf(prefs.budgetPeriod) }
+    var hasSmsPermission by remember { mutableStateOf(isSmsPermissionGranted(context)) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasSmsPermission = granted
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasSmsPermission = isSmsPermissionGranted(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -711,25 +750,50 @@ private fun SettingsTabContent(
             shape = RoundedCornerShape(12.dp),
             tonalElevation = 1.dp
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Show summary in home widget", fontWeight = FontWeight.SemiBold)
+            ListItem(
+                headlineContent = { Text("SMS permission", fontWeight = FontWeight.SemiBold) },
+                supportingContent = {
                     Text(
-                        "Turn off to keep widget details private.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        if (hasSmsPermission) {
+                            "Enable SMS import access. Turning off opens app settings."
+                        } else {
+                            "Enable SMS import access."
+                        }
+                    )
+                },
+                trailingContent = {
+                    Switch(
+                        checked = hasSmsPermission,
+                        onCheckedChange = { enabled ->
+                            if (enabled) {
+                                permissionLauncher.launch(Manifest.permission.READ_SMS)
+                            } else {
+                                openAppPermissionSettings(context)
+                            }
+                        }
                     )
                 }
-                Switch(
-                    checked = showWidgetSummary,
-                    onCheckedChange = onShowWidgetSummaryChanged
-                )
-            }
+            )
+        }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            tonalElevation = 1.dp
+        ) {
+            ListItem(
+                headlineContent = { Text("Show summary in home widget", fontWeight = FontWeight.SemiBold) },
+                supportingContent = {
+                    Text(
+                        "Turn off to keep widget details private."
+                    )
+                },
+                trailingContent = {
+                    Switch(
+                        checked = showWidgetSummary,
+                        onCheckedChange = onShowWidgetSummaryChanged
+                    )
+                }
+            )
         }
 
         Box {
@@ -1279,6 +1343,20 @@ private fun loadDeviceSmsSenders(context: android.content.Context): List<String>
     }
 
     return senderSet.toList()
+}
+
+private fun isSmsPermissionGranted(context: Context): Boolean {
+    return ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.READ_SMS
+    ) == PackageManager.PERMISSION_GRANTED
+}
+
+private fun openAppPermissionSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+        data = Uri.fromParts("package", context.packageName, null)
+    }
+    context.startActivity(intent)
 }
 
 private fun loadDeviceSmsMessagesForSender(context: android.content.Context, sender: String): List<DeviceSmsMessage> {

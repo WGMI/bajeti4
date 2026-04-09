@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
 import android.provider.Telephony
+import android.util.Log
 import android.widget.RemoteViews
 import android.widget.Toast
 import androidx.core.content.ContextCompat
@@ -20,8 +21,10 @@ import com.clerk.api.network.serialization.onSuccess
 import com.clerk.api.session.fetchToken
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -35,6 +38,7 @@ private const val HOME_WIDGET_PREFS = "home_widget_prefs"
 private const val PREF_SHOW_SUMMARY = "show_summary"
 private const val WIDGET_BASE_URL = "https://bajeti-v2.vercel.app"
 private const val WIDGET_BATCH_SIZE = 100
+private const val TAG = "BajetiWidget"
 
 class HomeScreenWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(
@@ -47,19 +51,37 @@ class HomeScreenWidgetProvider : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
-        when (intent.action) {
+        val action = intent.action
+        Log.i(TAG, "onReceive action=$action")
+        when (action) {
             WIDGET_ACTION_REFRESH -> {
+                Log.i(TAG, "refresh: updating widgets")
                 updateAllWidgets(context)
             }
             WIDGET_ACTION_ADD_ALL -> {
+                Log.i(TAG, "add_all: starting async work")
                 val pendingResult = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
-                    val result = importAllNewMessagesFromWatchedSenders(context)
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(context, result, Toast.LENGTH_SHORT).show()
+                    try {
+                        val result = importAllNewMessagesFromWatchedSenders(context)
+                        Log.i(TAG, "add_all: finished: $result")
+                        Handler(Looper.getMainLooper()).post {
+                            Toast.makeText(context.applicationContext, result, Toast.LENGTH_LONG).show()
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "add_all: failed", e)
+                        Handler(Looper.getMainLooper()).post {
+                            Toast.makeText(
+                                context.applicationContext,
+                                "Import error: ${e.message}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    } finally {
+                        updateAllWidgets(context)
+                        pendingResult.finish()
+                        Log.i(TAG, "add_all: widget refresh + goAsync finished")
                     }
-                    updateAllWidgets(context)
-                    pendingResult.finish()
                 }
             }
         }
@@ -70,6 +92,7 @@ class HomeScreenWidgetProvider : AppWidgetProvider() {
             val manager = AppWidgetManager.getInstance(context)
             val component = ComponentName(context, HomeScreenWidgetProvider::class.java)
             val ids = manager.getAppWidgetIds(component)
+            Log.i(TAG, "updateAllWidgets: idCount=${ids.size}")
             if (ids.isNotEmpty()) {
                 updateWidgets(context, manager, ids)
             }
@@ -85,6 +108,11 @@ private fun updateWidgets(
     val showSummary = loadShowSummaryInWidget(context)
     val watchedSenders = loadWatchedSendersForWidget(context)
     val newMessagesCount = countNewMessages(context, watchedSenders)
+    Log.i(
+        TAG,
+        "updateWidgets: senders=${watchedSenders.size} newMessages=$newMessagesCount " +
+            "smsPerm=${hasSmsPermission(context)}"
+    )
 
     CoroutineScope(Dispatchers.IO).launch {
         val summaryText = if (showSummary) loadSummaryTextForWidget() else null
@@ -162,10 +190,20 @@ private suspend fun loadSummaryTextForWidget(): String {
 
 private suspend fun importAllNewMessagesFromWatchedSenders(context: Context): String {
     val watchedSenders = loadWatchedSendersForWidget(context)
-    if (watchedSenders.isEmpty()) return "No watched senders"
-    if (!hasSmsPermission(context)) return "SMS permission required"
+    if (watchedSenders.isEmpty()) {
+        Log.w(TAG, "import: no watched senders")
+        return "No watched senders"
+    }
+    if (!hasSmsPermission(context)) {
+        Log.w(TAG, "import: READ_SMS not granted")
+        return "SMS permission required"
+    }
 
-    val token = getWidgetJwtToken() ?: return "Sign in required"
+    val token = getWidgetJwtToken()
+    if (token == null) {
+        Log.w(TAG, "import: no JWT (Clerk session missing or token fetch failed)")
+        return "Sign in required — open the app once so your session loads"
+    }
     var imported = 0
     var failedSenders = 0
 
@@ -173,6 +211,10 @@ private suspend fun importAllNewMessagesFromWatchedSenders(context: Context): St
         val allMessages = loadDeviceSmsMessagesForSenderForWidget(context, sender)
         val lastSyncedId = loadLastSyncedSmsIdForWidget(context, sender)
         val newMessages = allMessages.filter { it.id > lastSyncedId }.sortedBy { it.id }
+        Log.i(
+            TAG,
+            "import sender=$sender onDevice=${allMessages.size} lastSyncedId=$lastSyncedId new=${newMessages.size}"
+        )
         if (newMessages.isEmpty()) return@forEach
 
         val batches = newMessages.chunked(WIDGET_BATCH_SIZE)
@@ -183,6 +225,7 @@ private suspend fun importAllNewMessagesFromWatchedSenders(context: Context): St
             val bodyList = batch.map { it.body }
             val success = importSmsBulkForWidget(token, bodyList)
             if (!success) {
+                Log.e(TAG, "import: bulk API failed for sender=$sender batchSize=${batch.size}")
                 senderFailed = true
                 break
             }
@@ -195,6 +238,7 @@ private suspend fun importAllNewMessagesFromWatchedSenders(context: Context): St
         } else if (latestSyncedId > lastSyncedId) {
             saveLastSyncedSmsIdForWidget(context, sender, latestSyncedId)
             saveLastSyncedAtMillisForWidget(context, sender, System.currentTimeMillis())
+            Log.i(TAG, "import: saved lastSyncedId=$latestSyncedId for sender=$sender")
         }
     }
 
@@ -224,6 +268,12 @@ private suspend fun importSmsBulkForWidget(token: String, messages: List<String>
             output.write(payload.toString().toByteArray(Charsets.UTF_8))
         }
         val code = connection.responseCode
+        if (code !in 200..299) {
+            val err = runCatching {
+                connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            }.getOrDefault("")
+            Log.e(TAG, "bulk import HTTP $code bodySnippet=${err.take(200)}")
+        }
         code in 200..299
     }.getOrDefault(false)
 }
@@ -252,10 +302,30 @@ private fun countNewMessages(context: Context, watchedSenders: List<String>): In
 }
 
 private suspend fun getWidgetJwtToken(): String? {
+    val initialized = withTimeoutOrNull(8_000L) {
+        Clerk.isInitialized.first { it }
+    } != null
+    if (!initialized) {
+        Log.w(TAG, "Clerk.isInitialized did not become true within timeout")
+        return null
+    }
+    if (Clerk.session == null) {
+        Log.w(TAG, "Clerk.session is null after init (signed out?)")
+        return null
+    }
     var token: String? = null
     Clerk.session?.fetchToken()
-        ?.onSuccess { token = it.jwt }
-        ?.onFailure { token = null }
+        ?.onSuccess {
+            token = it.jwt
+            Log.i(TAG, "fetchToken ok (jwt length=${it.jwt.length})")
+        }
+        ?.onFailure {
+            token = null
+            Log.e(TAG, "fetchToken failed", it.throwable)
+        }
+    if (token == null) {
+        Log.w(TAG, "fetchToken returned null jwt")
+    }
     return token
 }
 

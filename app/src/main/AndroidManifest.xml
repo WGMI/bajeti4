@@ -29,9 +29,10 @@
             </intent-filter>
         </activity>
 
+        <!-- exported=true: home launcher delivers widget button PendingIntents; false breaks ADD_ALL/REFRESH on many devices/API levels -->
         <receiver
             android:name=".HomeScreenWidgetProvider"
-            android:exported="false">
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                 <action android:name="com.example.bajeti.widget.REFRESH" />
