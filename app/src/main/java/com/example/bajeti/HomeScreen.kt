@@ -39,7 +39,11 @@ import androidx.compose.material3.DividerDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -50,6 +54,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -86,10 +95,12 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
+import kotlin.random.Random
 
 private const val BASE_URL = "https://bajeti-v2.vercel.app"
 private const val HOME_TAG = "BajetiHome"
@@ -149,7 +160,31 @@ private data class BulkImportSummaryCounts(
 
 private data class DeviceSmsMessage(
     val id: Long,
-    val body: String
+    val body: String,
+    val timestampMillis: Long
+)
+
+private data class SmsCategory(
+    val id: String,
+    val name: String,
+    val type: String,
+    val isDefault: Boolean
+)
+
+private data class SmsPreviewPayload(
+    val amount: String,
+    val categoryId: String,
+    val date: String,
+    val notes: String,
+    val type: String,
+    val smsCounterparty: String,
+    val smsCounterpartyKey: String
+)
+
+private data class SmsPreviewResponse(
+    val status: String,
+    val reason: String?,
+    val preview: SmsPreviewPayload?
 )
 
 private const val BULK_IMPORT_BATCH_SIZE = 100
@@ -459,6 +494,10 @@ private fun SmsImportTabContent(
     var importingSender by remember { mutableStateOf<String?>(null) }
     var importProgressText by remember { mutableStateOf<String?>(null) }
     var importSummaryDialog by remember { mutableStateOf<String?>(null) }
+    var importStartDates by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var importSettingsDialogSender by remember { mutableStateOf<String?>(null) }
+    var showStartDatePickerForSender by remember { mutableStateOf<String?>(null) }
+    var selectedSenderForPreview by remember { mutableStateOf<String?>(null) }
     val filteredSenders = remember(deviceSenders, senderSearchQuery) {
         val query = senderSearchQuery.trim()
         if (query.isBlank()) deviceSenders
@@ -478,6 +517,15 @@ private fun SmsImportTabContent(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
+    }
+
+    if (selectedSenderForPreview != null) {
+        SenderPreviewScreen(
+            sender = selectedSenderForPreview.orEmpty(),
+            hasSmsPermission = hasSmsPermission,
+            onBack = { selectedSenderForPreview = null }
+        )
+        return
     }
 
     Column(
@@ -569,6 +617,7 @@ private fun SmsImportTabContent(
                         Text(sender)
                         val lastSyncedId = loadLastSyncedSmsId(context, sender)
                         val lastSyncedAtMillis = loadLastSyncedAtMillis(context, sender)
+                        val importStartDate = importStartDates[sender].orEmpty()
                         Text(
                             text = if (lastSyncedId < 0L) {
                                 "Last synced: never"
@@ -584,6 +633,19 @@ private fun SmsImportTabContent(
                                     importingSender = sender
                                     scope.launch {
                                         try {
+                                            val normalizedStartDate = importStartDate.trim()
+                                            val startAtMillis = if (normalizedStartDate.isBlank()) {
+                                                null
+                                            } else {
+                                                parseStartDateToMillis(normalizedStartDate)
+                                            }
+                                            if (normalizedStartDate.isNotBlank() && startAtMillis == null) {
+                                                importSummaryDialog =
+                                                    "Sender: $sender\n" +
+                                                        "Status: Invalid start date.\n" +
+                                                        "Use YYYY-MM-DD (example: 2026-04-01)."
+                                                return@launch
+                                            }
                                             val allMessages = withContext(Dispatchers.IO) {
                                                 loadDeviceSmsMessagesForSender(context, sender)
                                             }
@@ -594,14 +656,20 @@ private fun SmsImportTabContent(
                                             }
 
                                             val lastSyncedId = loadLastSyncedSmsId(context, sender)
-                                            val newMessages = allMessages
-                                                .filter { it.id > lastSyncedId }
+                                            val messagesByDate = if (startAtMillis == null) {
+                                                allMessages
+                                            } else {
+                                                allMessages.filter { it.timestampMillis >= startAtMillis }
+                                            }
+                                            val newMessages = messagesByDate
+                                                .filter { startAtMillis != null || it.id > lastSyncedId }
                                                 .sortedBy { it.id }
 
                                             if (newMessages.isEmpty()) {
                                                 importSummaryDialog =
                                                     "Sender: $sender\n" +
                                                         "Messages found: ${allMessages.size}\n" +
+                                                        if (startAtMillis != null) "Messages from start date: ${messagesByDate.size}\n" else "" +
                                                         "New messages: 0\n" +
                                                         "Status: Up to date."
                                                 return@launch
@@ -651,6 +719,7 @@ private fun SmsImportTabContent(
                                             importSummaryDialog =
                                                 "Sender: $sender\n" +
                                                     "Messages found: ${allMessages.size}\n" +
+                                                    if (startAtMillis != null) "Messages from start date: ${messagesByDate.size}\n" else "" +
                                                     "New messages synced: ${newMessages.size}\n" +
                                                     "Batches: ${batches.size} (max $BULK_IMPORT_BATCH_SIZE per request)\n" +
                                                     "Created: ${total.created}\n" +
@@ -675,6 +744,24 @@ private fun SmsImportTabContent(
                             OutlinedButton(onClick = { onRemoveSender(sender) }) {
                                 Text("Remove")
                             }
+                            IconButton(
+                                enabled = importingSender != sender,
+                                onClick = { importSettingsDialogSender = sender }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Settings,
+                                    contentDescription = "Import settings"
+                                )
+                            }
+                            IconButton(
+                                enabled = importingSender != sender,
+                                onClick = { selectedSenderForPreview = sender }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Visibility,
+                                    contentDescription = "Preview sender messages"
+                                )
+                            }
                         }
                         if (importingSender == sender && !importProgressText.isNullOrBlank()) {
                             Text(
@@ -698,7 +785,494 @@ private fun SmsImportTabContent(
                 }
             )
         }
+        if (importSettingsDialogSender != null) {
+            val sender = importSettingsDialogSender.orEmpty()
+            val currentStartDate = importStartDates[sender].orEmpty()
+            AlertDialog(
+                onDismissRequest = { importSettingsDialogSender = null },
+                title = { Text("Import settings") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Sender: $sender")
+                        Text(
+                            text = if (currentStartDate.isBlank()) {
+                                "Start date: not set"
+                            } else {
+                                "Start date: $currentStartDate"
+                            },
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { showStartDatePickerForSender = sender }) {
+                                Text("Select date")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    importStartDates = importStartDates.toMutableMap().apply {
+                                        remove(sender)
+                                    }
+                                }
+                            ) {
+                                Text("Clear date")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                clearLastSyncedState(context, sender)
+                                importSettingsDialogSender = null
+                                importSummaryDialog =
+                                    "Sender: $sender\nStatus: Import state reset. You can reimport now."
+                            }
+                        ) {
+                            Text("Reset import state")
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { importSettingsDialogSender = null }) {
+                        Text("Done")
+                    }
+                }
+            )
+        }
+        if (showStartDatePickerForSender != null) {
+            val sender = showStartDatePickerForSender.orEmpty()
+            val datePickerState = rememberDatePickerState()
+            DatePickerDialog(
+                onDismissRequest = { showStartDatePickerForSender = null },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val selectedMillis = datePickerState.selectedDateMillis
+                            if (selectedMillis != null) {
+                                val selectedDate = formatDatePickerSelection(selectedMillis)
+                                if (selectedDate != null) {
+                                    importStartDates = importStartDates.toMutableMap().apply {
+                                        put(sender, selectedDate)
+                                    }
+                                }
+                            }
+                            showStartDatePickerForSender = null
+                        }
+                    ) {
+                        Text("OK")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showStartDatePickerForSender = null }) {
+                        Text("Cancel")
+                    }
+                }
+            ) {
+                DatePicker(state = datePickerState)
+            }
+        }
     }
+}
+
+@Composable
+private fun SenderPreviewScreen(
+    sender: String,
+    hasSmsPermission: Boolean,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var refreshNonce by remember { mutableStateOf(0) }
+    var loadingMessages by remember { mutableStateOf(true) }
+    var screenError by remember { mutableStateOf<String?>(null) }
+    var messages by remember(sender) { mutableStateOf<List<DeviceSmsMessage>>(emptyList()) }
+    var previewingMessageId by remember { mutableStateOf<Long?>(null) }
+    var editorMessage by remember { mutableStateOf<DeviceSmsMessage?>(null) }
+    var editorDraft by remember { mutableStateOf<SmsPreviewPayload?>(null) }
+    var editorCategories by remember { mutableStateOf<List<SmsCategory>>(emptyList()) }
+    var editorStatus by remember { mutableStateOf("") }
+    var editorNeedsCategory by remember { mutableStateOf(false) }
+    var savingTransaction by remember { mutableStateOf(false) }
+    var infoDialog by remember { mutableStateOf<String?>(null) }
+
+    fun closeEditor() {
+        editorMessage = null
+        editorDraft = null
+        editorCategories = emptyList()
+        editorStatus = ""
+        editorNeedsCategory = false
+    }
+
+    LaunchedEffect(sender, hasSmsPermission, refreshNonce) {
+        loadingMessages = true
+        screenError = null
+        if (!hasSmsPermission) {
+            messages = emptyList()
+            loadingMessages = false
+            return@LaunchedEffect
+        }
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                val syncedId = loadLastSyncedSmsId(context, sender)
+                loadDeviceSmsMessagesForSender(context, sender)
+                    .filter { it.id > syncedId }
+                    .sortedByDescending { it.timestampMillis }
+            }
+        }
+        result.onSuccess {
+            messages = it
+        }.onFailure {
+            messages = emptyList()
+            screenError = it.message ?: "Failed to load sender messages."
+        }
+        loadingMessages = false
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onBack) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back to sender list"
+                    )
+                }
+                Text(
+                    "Preview sender",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            OutlinedButton(
+                onClick = { refreshNonce++ },
+                enabled = !loadingMessages
+            ) {
+                Text("Refresh")
+            }
+        }
+        Text(sender, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+        when {
+            !hasSmsPermission -> {
+                Text(
+                    "Enable SMS permission to view sender messages.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            loadingMessages -> {
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            }
+            screenError != null -> {
+                Text(screenError.orEmpty(), color = MaterialTheme.colorScheme.error)
+            }
+            messages.isEmpty() -> {
+                Text(
+                    "No new messages found for this sender.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            else -> {
+                Text(
+                    "New SMS messages ready for preview: ${messages.size}",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(messages) { message ->
+                        Surface(shape = RoundedCornerShape(12.dp), tonalElevation = 1.dp) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    formatSyncTimestamp(message.timestampMillis),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(message.body, style = MaterialTheme.typography.bodyMedium)
+                                OutlinedButton(
+                                    enabled = previewingMessageId != message.id && !savingTransaction,
+                                    onClick = {
+                                        previewingMessageId = message.id
+                                        scope.launch {
+                                            previewSmsMessage(
+                                                message = message.body,
+                                                timestamp = message.timestampMillis,
+                                                includeFeeInExpense = false
+                                            ).onSuccess { response ->
+                                                Log.d(
+                                                    HOME_TAG,
+                                                    "Preview clicked sender=$sender smsId=${message.id} status=${response.status} reason=${response.reason ?: "none"} preview=${response.preview}"
+                                                )
+                                                when (response.status) {
+                                                    "ignored" -> {
+                                                        infoDialog = response.reason
+                                                            ?: "This SMS could not be parsed into a transaction."
+                                                    }
+                                                    "ready", "needs_category" -> {
+                                                        val preview = response.preview
+                                                        if (preview == null) {
+                                                            infoDialog = "No preview returned for this SMS."
+                                                        } else {
+                                                            fetchSmsCategories()
+                                                                .onSuccess { categories ->
+                                                                    editorMessage = message
+                                                                    editorDraft = preview
+                                                                    editorCategories = categories
+                                                                    editorStatus = response.status
+                                                                    editorNeedsCategory = response.status == "needs_category"
+                                                                }
+                                                                .onFailure {
+                                                                    infoDialog = it.message
+                                                                        ?: "Failed to load categories."
+                                                                }
+                                                        }
+                                                    }
+                                                    else -> {
+                                                        infoDialog =
+                                                            "Unexpected status from preview endpoint: ${response.status}"
+                                                    }
+                                                }
+                                            }.onFailure {
+                                                Log.e(
+                                                    HOME_TAG,
+                                                    "Preview failed sender=$sender smsId=${message.id}",
+                                                    it
+                                                )
+                                                infoDialog = it.message ?: "Unable to preview this SMS."
+                                            }
+                                            previewingMessageId = null
+                                        }
+                                    }
+                                ) {
+                                    Text(
+                                        if (previewingMessageId == message.id) {
+                                            "Previewing..."
+                                        } else {
+                                            "Preview SMS"
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (editorMessage != null && editorDraft != null) {
+        val activeMessage = editorMessage
+        val activeDraft = editorDraft
+        if (activeMessage != null && activeDraft != null) {
+            SmsPreviewEditorDialog(
+                sender = sender,
+                status = editorStatus,
+                categories = editorCategories,
+                needsCategory = editorNeedsCategory,
+                initialDraft = activeDraft,
+                saving = savingTransaction,
+                onDismiss = { if (!savingTransaction) closeEditor() },
+                onSave = { updatedDraft ->
+                    savingTransaction = true
+                    scope.launch {
+                        createTransactionFromSms(updatedDraft)
+                            .onSuccess {
+                                val currentSyncedId = loadLastSyncedSmsId(context, sender)
+                                if (activeMessage.id > currentSyncedId) {
+                                    saveLastSyncedSmsId(context, sender, activeMessage.id)
+                                    saveLastSyncedAtMillis(context, sender, System.currentTimeMillis())
+                                }
+                                messages = messages.filterNot { it.id == activeMessage.id }
+                                infoDialog = "Transaction saved."
+                                closeEditor()
+                                HomeScreenWidgetProvider.updateAllWidgets(context)
+                            }
+                            .onFailure {
+                                infoDialog = it.message ?: "Failed to save transaction."
+                            }
+                        savingTransaction = false
+                    }
+                }
+            )
+        }
+    }
+
+    if (infoDialog != null) {
+        AlertDialog(
+            onDismissRequest = { infoDialog = null },
+            title = { Text("Sender preview") },
+            text = { Text(infoDialog.orEmpty()) },
+            confirmButton = {
+                TextButton(onClick = { infoDialog = null }) {
+                    Text("OK")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SmsPreviewEditorDialog(
+    sender: String,
+    status: String,
+    categories: List<SmsCategory>,
+    needsCategory: Boolean,
+    initialDraft: SmsPreviewPayload,
+    saving: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (SmsPreviewPayload) -> Unit
+) {
+    var amount by remember(initialDraft) { mutableStateOf(initialDraft.amount) }
+    var categoryId by remember(initialDraft) { mutableStateOf(initialDraft.categoryId) }
+    var date by remember(initialDraft) { mutableStateOf(initialDraft.date) }
+    var notes by remember(initialDraft) { mutableStateOf(initialDraft.notes) }
+    var type by remember(initialDraft) { mutableStateOf(initialDraft.type) }
+    var smsCounterparty by remember(initialDraft) { mutableStateOf(initialDraft.smsCounterparty) }
+    var smsCounterpartyKey by remember(initialDraft) { mutableStateOf(initialDraft.smsCounterpartyKey) }
+    var categoryExpanded by remember { mutableStateOf(false) }
+    var typeExpanded by remember { mutableStateOf(false) }
+
+    val selectedCategoryName = categories.firstOrNull { it.id == categoryId }?.name ?: "Choose category"
+    val amountValue = amount.trim().toDoubleOrNull()
+    val normalizedType = type.trim().lowercase()
+    val canSave = !saving &&
+        amountValue != null &&
+        amountValue > 0 &&
+        date.trim().isNotBlank() &&
+        categoryId.trim().isNotBlank() &&
+        (normalizedType == "income" || normalizedType == "expense")
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("SMS preview editor") },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                Text("Sender: $sender")
+                Text("Preview status: $status", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (needsCategory) {
+                    Text(
+                        "Category is required for this SMS before saving.",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                OutlinedTextField(
+                    value = amount,
+                    onValueChange = { amount = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Amount") },
+                    singleLine = true
+                )
+                Box {
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { categoryExpanded = true }
+                    ) {
+                        Text("Category: $selectedCategoryName")
+                    }
+                    DropdownMenu(
+                        expanded = categoryExpanded,
+                        onDismissRequest = { categoryExpanded = false }
+                    ) {
+                        categories.forEach { category ->
+                            DropdownMenuItem(
+                                text = { Text("${category.name} (${category.type})") },
+                                onClick = {
+                                    categoryId = category.id
+                                    categoryExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = date,
+                    onValueChange = { date = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Date (YYYY-MM-DD)") },
+                    singleLine = true
+                )
+                Box {
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { typeExpanded = true }
+                    ) {
+                        Text("Type: $normalizedType")
+                    }
+                    DropdownMenu(
+                        expanded = typeExpanded,
+                        onDismissRequest = { typeExpanded = false }
+                    ) {
+                        listOf("income", "expense").forEach { item ->
+                            DropdownMenuItem(
+                                text = { Text(item) },
+                                onClick = {
+                                    type = item
+                                    typeExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = notes,
+                    onValueChange = { notes = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Notes") }
+                )
+                OutlinedTextField(
+                    value = smsCounterparty,
+                    onValueChange = { smsCounterparty = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("smsCounterparty (optional)") }
+                )
+                OutlinedTextField(
+                    value = smsCounterpartyKey,
+                    onValueChange = { smsCounterpartyKey = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("smsCounterpartyKey (optional)") }
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = canSave,
+                onClick = {
+                    onSave(
+                        SmsPreviewPayload(
+                            amount = amount.trim(),
+                            categoryId = categoryId.trim(),
+                            date = date.trim(),
+                            notes = notes.trim(),
+                            type = normalizedType,
+                            smsCounterparty = smsCounterparty.trim(),
+                            smsCounterpartyKey = smsCounterpartyKey.trim()
+                        )
+                    )
+                }
+            ) {
+                Text(if (saving) "Saving..." else "Save transaction")
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !saving, onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable
@@ -1044,6 +1618,117 @@ private suspend fun importSmsBulk(
     }
 }
 
+private suspend fun previewSmsMessage(
+    message: String,
+    timestamp: Long?,
+    includeFeeInExpense: Boolean
+): Result<SmsPreviewResponse> = withContext(Dispatchers.IO) {
+    if (message.isBlank()) {
+        return@withContext Result.failure(IllegalArgumentException("SMS message is required."))
+    }
+    val token = getJwtToken() ?: return@withContext Result.failure(IllegalStateException("Unauthorized"))
+    runCatching {
+        val connection = (URL("$BASE_URL/api/sms/preview").openConnection() as HttpURLConnection)
+        connection.requestMethod = "POST"
+        connection.setRequestProperty("Authorization", "Bearer $token")
+        connection.setRequestProperty("Content-Type", "application/json")
+        connection.setRequestProperty("Accept", "application/json")
+        connection.doOutput = true
+
+        val payload = JSONObject().apply {
+            put("message", message)
+            if (timestamp != null) put("timestamp", timestamp)
+            put("includeFeeInExpense", includeFeeInExpense)
+        }
+        connection.outputStream.use { output ->
+            output.write(payload.toString().toByteArray(Charsets.UTF_8))
+        }
+
+        val responseCode = connection.responseCode
+        val rawBody = runCatching {
+            val stream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
+            stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        }.getOrDefault("")
+        Log.d(HOME_TAG, "POST /api/sms/preview responseCode=$responseCode body=$rawBody")
+        if (responseCode !in 200..299) throw IllegalStateException("HTTP $responseCode: $rawBody")
+        if (rawBody.isBlank()) throw IllegalStateException("Empty preview response.")
+        val json = JSONObject(rawBody)
+        val status = json.optString("status").trim()
+        if (status.isBlank()) throw IllegalStateException("Preview response missing status.")
+        SmsPreviewResponse(
+            status = status,
+            reason = json.optString("reason").takeIf { it.isNotBlank() },
+            preview = json.optJSONObject("preview")?.let { parseSmsPreviewPayload(it) }
+        )
+    }
+}
+
+private suspend fun fetchSmsCategories(): Result<List<SmsCategory>> = withContext(Dispatchers.IO) {
+    val token = getJwtToken() ?: return@withContext Result.failure(IllegalStateException("Unauthorized"))
+    runCatching {
+        val connection = (URL("$BASE_URL/api/sms/categories").openConnection() as HttpURLConnection)
+        connection.requestMethod = "GET"
+        connection.setRequestProperty("Authorization", "Bearer $token")
+        connection.setRequestProperty("Accept", "application/json")
+        val responseCode = connection.responseCode
+        val rawBody = runCatching {
+            val stream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
+            stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        }.getOrDefault("")
+        Log.d(HOME_TAG, "GET /api/sms/categories responseCode=$responseCode body=$rawBody")
+        if (responseCode !in 200..299) throw IllegalStateException("HTTP $responseCode: $rawBody")
+        parseSmsCategories(rawBody)
+    }
+}
+
+private suspend fun createTransactionFromSms(preview: SmsPreviewPayload): Result<Unit> = withContext(Dispatchers.IO) {
+    val amountValue = preview.amount.toDoubleOrNull()
+        ?: return@withContext Result.failure(IllegalArgumentException("Amount must be a number."))
+    if (amountValue <= 0.0) {
+        return@withContext Result.failure(IllegalArgumentException("Amount must be greater than zero."))
+    }
+    val normalizedType = preview.type.trim().lowercase()
+    if (normalizedType != "income" && normalizedType != "expense") {
+        return@withContext Result.failure(IllegalArgumentException("Type must be income or expense."))
+    }
+    if (preview.categoryId.isBlank()) {
+        return@withContext Result.failure(IllegalArgumentException("Category is required."))
+    }
+    if (preview.date.isBlank()) {
+        return@withContext Result.failure(IllegalArgumentException("Date is required."))
+    }
+    val token = getJwtToken() ?: return@withContext Result.failure(IllegalStateException("Unauthorized"))
+    runCatching {
+        val connection = (URL("$BASE_URL/api/transactions").openConnection() as HttpURLConnection)
+        connection.requestMethod = "POST"
+        connection.setRequestProperty("Authorization", "Bearer $token")
+        connection.setRequestProperty("Content-Type", "application/json")
+        connection.setRequestProperty("Accept", "application/json")
+        connection.doOutput = true
+
+        val payload = JSONObject().apply {
+            put("amount", amountValue)
+            put("categoryId", preview.categoryId)
+            put("date", preview.date)
+            put("notes", preview.notes)
+            put("type", normalizedType)
+            put("idempotencyKey", "sms-${System.currentTimeMillis()}-${Random.nextInt(100000, 999999)}")
+        }
+        connection.outputStream.use { output ->
+            output.write(payload.toString().toByteArray(Charsets.UTF_8))
+        }
+
+        val responseCode = connection.responseCode
+        val rawBody = runCatching {
+            val stream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
+            stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        }.getOrDefault("")
+        Log.d(HOME_TAG, "POST /api/transactions responseCode=$responseCode body=$rawBody")
+        if (responseCode !in 200..299) throw IllegalStateException("HTTP $responseCode: $rawBody")
+        Unit
+    }
+}
+
 private suspend fun fetchSummary(month: String, trendMonths: Int): Result<SummaryResponse> = withContext(Dispatchers.IO) {
     if (!isValidMonth(month)) return@withContext Result.failure(IllegalArgumentException("Invalid month format (YYYY-MM)."))
     val trend = trendMonths.coerceIn(1, 24)
@@ -1061,6 +1746,51 @@ private suspend fun fetchSummary(month: String, trendMonths: Int): Result<Summar
         if (responseCode !in 200..299) throw IllegalStateException("HTTP $responseCode: $rawBody")
         parseSummaryResponse(JSONObject(rawBody))
     }
+}
+
+private fun parseSmsCategories(rawBody: String): List<SmsCategory> {
+    if (rawBody.isBlank()) return emptyList()
+    val categoriesArray = runCatching {
+        JSONArray(rawBody)
+    }.getOrElse {
+        JSONObject(rawBody).optJSONArray("categories") ?: JSONArray()
+    }
+    return buildList {
+        for (i in 0 until categoriesArray.length()) {
+            val item = categoriesArray.optJSONObject(i) ?: continue
+            add(
+                SmsCategory(
+                    id = item.optString("id"),
+                    name = item.optString("name"),
+                    type = item.optString("type"),
+                    isDefault = item.optBoolean("isDefault", false)
+                )
+            )
+        }
+    }.filter { it.id.isNotBlank() && it.name.isNotBlank() }
+}
+
+private fun parseSmsPreviewPayload(json: JSONObject): SmsPreviewPayload {
+    val amountValue = when (val rawAmount = json.opt("amount")) {
+        is Number -> rawAmount.toString()
+        is String -> rawAmount
+        else -> ""
+    }
+    val normalizedType = json.optString("type").trim().lowercase().let { type ->
+        if (type == "income" || type == "expense") type else "expense"
+    }
+    val dateValue = json.optString("date").ifBlank {
+        LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
+    }
+    return SmsPreviewPayload(
+        amount = amountValue.trim(),
+        categoryId = json.optString("categoryId").trim(),
+        date = dateValue,
+        notes = json.optString("notes").trim(),
+        type = normalizedType,
+        smsCounterparty = json.optString("smsCounterparty").trim(),
+        smsCounterpartyKey = json.optString("smsCounterpartyKey").trim()
+    )
 }
 
 private suspend fun fetchSettingsOptions(): Result<SettingsOptions> = withContext(Dispatchers.IO) {
@@ -1367,7 +2097,7 @@ private fun loadDeviceSmsMessagesForSender(context: android.content.Context, sen
     if (!hasSmsPermission) return emptyList()
 
     val messages = mutableListOf<DeviceSmsMessage>()
-    val projection = arrayOf(Telephony.Sms._ID, Telephony.Sms.BODY)
+    val projection = arrayOf(Telephony.Sms._ID, Telephony.Sms.BODY, Telephony.Sms.DATE)
     val selection = "${Telephony.Sms.ADDRESS} = ?"
     val selectionArgs = arrayOf(sender)
     val sortOrder = "${Telephony.Sms.DATE} DESC"
@@ -1382,12 +2112,14 @@ private fun loadDeviceSmsMessagesForSender(context: android.content.Context, sen
         )?.use { cursor ->
             val idIndex = cursor.getColumnIndex(Telephony.Sms._ID)
             val bodyIndex = cursor.getColumnIndex(Telephony.Sms.BODY)
-            if (idIndex < 0 || bodyIndex < 0) return@use
+            val dateIndex = cursor.getColumnIndex(Telephony.Sms.DATE)
+            if (idIndex < 0 || bodyIndex < 0 || dateIndex < 0) return@use
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idIndex)
                 val body = cursor.getString(bodyIndex)?.trim().orEmpty()
+                val timestampMillis = cursor.getLong(dateIndex)
                 if (body.isNotBlank()) {
-                    messages.add(DeviceSmsMessage(id = id, body = body))
+                    messages.add(DeviceSmsMessage(id = id, body = body, timestampMillis = timestampMillis))
                 }
             }
         }
@@ -1396,4 +2128,30 @@ private fun loadDeviceSmsMessagesForSender(context: android.content.Context, sen
     }
 
     return messages
+}
+
+private fun clearLastSyncedState(context: android.content.Context, sender: String) {
+    context.getSharedPreferences("sms_sync_prefs", android.content.Context.MODE_PRIVATE)
+        .edit()
+        .remove(senderSyncKey(sender))
+        .remove(senderSyncTimeKey(sender))
+        .apply()
+}
+
+private fun parseStartDateToMillis(date: String): Long? {
+    return runCatching {
+        LocalDate.parse(date.trim(), DateTimeFormatter.ISO_LOCAL_DATE)
+            .atStartOfDay(ZoneId.systemDefault())
+            .toInstant()
+            .toEpochMilli()
+    }.getOrNull()
+}
+
+private fun formatDatePickerSelection(selectedMillis: Long): String? {
+    return runCatching {
+        Instant.ofEpochMilli(selectedMillis)
+            .atZone(java.time.ZoneOffset.UTC)
+            .toLocalDate()
+            .format(DateTimeFormatter.ISO_LOCAL_DATE)
+    }.getOrNull()
 }
