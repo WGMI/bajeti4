@@ -223,6 +223,8 @@ fun HomeScreen(
     var refreshNonce by remember { mutableStateOf(0) }
     var watchedSenders by remember { mutableStateOf(loadWatchedSenders(context)) }
     var showWidgetSummary by remember { mutableStateOf(loadWidgetSummaryPreference(context)) }
+    var showWidgetIncomeExpense by remember { mutableStateOf(loadWidgetIncomeExpensePreference(context)) }
+    var showWidgetSmsButton by remember { mutableStateOf(loadWidgetSmsBtnPreference(context)) }
     var selectedTab by remember { mutableStateOf(HomeTab.Overview) }
 
     LaunchedEffect(Unit) {
@@ -349,6 +351,8 @@ fun HomeScreen(
                     options = options,
                     prefs = prefs,
                     showWidgetSummary = showWidgetSummary,
+                    showWidgetIncomeExpense = showWidgetIncomeExpense,
+                    showWidgetSmsButton = showWidgetSmsButton,
                     onSavePreferences = { currency, budgetPeriod ->
                         val updatedPrefs = OnboardingPrefs(currency = currency, budgetPeriod = budgetPeriod)
                         onboarding = updatedPrefs
@@ -357,6 +361,16 @@ fun HomeScreen(
                     onShowWidgetSummaryChanged = { enabled ->
                         showWidgetSummary = enabled
                         saveWidgetSummaryPreference(context, enabled)
+                        HomeScreenWidgetProvider.updateAllWidgets(context)
+                    },
+                    onShowWidgetIncomeExpenseChanged = { enabled ->
+                        showWidgetIncomeExpense = enabled
+                        saveWidgetIncomeExpensePreference(context, enabled)
+                        HomeScreenWidgetProvider.updateAllWidgets(context)
+                    },
+                    onShowWidgetSmsBtnChanged = { enabled ->
+                        showWidgetSmsButton = enabled
+                        saveWidgetSmsBtnPreference(context, enabled)
                         HomeScreenWidgetProvider.updateAllWidgets(context)
                     },
                     onRedoSetup = { onboarding = null },
@@ -1280,8 +1294,12 @@ private fun SettingsTabContent(
     options: SettingsOptions,
     prefs: OnboardingPrefs,
     showWidgetSummary: Boolean,
+    showWidgetIncomeExpense: Boolean,
+    showWidgetSmsButton: Boolean,
     onSavePreferences: (currency: String, budgetPeriod: String) -> Unit,
     onShowWidgetSummaryChanged: (Boolean) -> Unit,
+    onShowWidgetIncomeExpenseChanged: (Boolean) -> Unit,
+    onShowWidgetSmsBtnChanged: (Boolean) -> Unit,
     onRedoSetup: () -> Unit,
     onSignOut: () -> Unit
 ) {
@@ -1349,25 +1367,37 @@ private fun SettingsTabContent(
                 }
             )
         }
+        Text("Widget", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp),
             tonalElevation = 1.dp
         ) {
-            ListItem(
-                headlineContent = { Text("Show summary in home widget", fontWeight = FontWeight.SemiBold) },
-                supportingContent = {
-                    Text(
-                        "Turn off to keep widget details private."
-                    )
-                },
-                trailingContent = {
-                    Switch(
-                        checked = showWidgetSummary,
-                        onCheckedChange = onShowWidgetSummaryChanged
-                    )
-                }
-            )
+            Column {
+                ListItem(
+                    headlineContent = { Text("Show current balance", fontWeight = FontWeight.SemiBold) },
+                    supportingContent = { Text("Display your current balance on the widget.") },
+                    trailingContent = {
+                        Switch(checked = showWidgetSummary, onCheckedChange = onShowWidgetSummaryChanged)
+                    }
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                ListItem(
+                    headlineContent = { Text("Show income/expense breakdown", fontWeight = FontWeight.SemiBold) },
+                    supportingContent = { Text("Display income and expense totals on the widget.") },
+                    trailingContent = {
+                        Switch(checked = showWidgetIncomeExpense, onCheckedChange = onShowWidgetIncomeExpenseChanged)
+                    }
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                ListItem(
+                    headlineContent = { Text("Show SMS import button", fontWeight = FontWeight.SemiBold) },
+                    supportingContent = { Text("Show the quick import button on the widget.") },
+                    trailingContent = {
+                        Switch(checked = showWidgetSmsButton, onCheckedChange = onShowWidgetSmsBtnChanged)
+                    }
+                )
+            }
         }
 
         Box {
@@ -1980,6 +2010,28 @@ private fun saveWidgetSummaryPreference(context: android.content.Context, showSu
     context.getSharedPreferences("home_widget_prefs", android.content.Context.MODE_PRIVATE)
         .edit()
         .putBoolean("show_summary", showSummary)
+        .apply()
+}
+
+private fun loadWidgetIncomeExpensePreference(context: android.content.Context): Boolean =
+    context.getSharedPreferences("home_widget_prefs", android.content.Context.MODE_PRIVATE)
+        .getBoolean("show_income_expense", true)
+
+private fun saveWidgetIncomeExpensePreference(context: android.content.Context, show: Boolean) {
+    context.getSharedPreferences("home_widget_prefs", android.content.Context.MODE_PRIVATE)
+        .edit()
+        .putBoolean("show_income_expense", show)
+        .apply()
+}
+
+private fun loadWidgetSmsBtnPreference(context: android.content.Context): Boolean =
+    context.getSharedPreferences("home_widget_prefs", android.content.Context.MODE_PRIVATE)
+        .getBoolean("show_sms_button", true)
+
+private fun saveWidgetSmsBtnPreference(context: android.content.Context, show: Boolean) {
+    context.getSharedPreferences("home_widget_prefs", android.content.Context.MODE_PRIVATE)
+        .edit()
+        .putBoolean("show_sms_button", show)
         .apply()
 }
 
